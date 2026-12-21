@@ -1,0 +1,1111 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Glass Glacier</title>
+<style>
+body{margin:0;background:#010308;color:#e2f6ff;font:13px system-ui;overflow:hidden}
+canvas{width:min(100vw,177.777778vh);height:min(100vh,56.25vw);position:absolute;inset:0;margin:auto;touch-action:none}
+aside,summary,button,select{border:1px solid #c6ecff30;border-radius:8px}
+aside{position:fixed;bottom:2vh;left:2vw;right:2vw;margin:auto;max-width:1080px;background:#061222cf;padding:12px;backdrop-filter:blur(16px)}
+section{display:flex;flex-wrap:wrap;align-items:center;gap:8px;margin:6px}
+button,select,summary{padding:6px 9px;background:#152739;color:inherit;cursor:pointer;font:inherit}
+button:hover{background:#26556c}
+input{accent-color:#69efd7;vertical-align:middle}
+#bar{flex:1}
+b{letter-spacing:3px;color:#86ffe4}
+output{font-variant-numeric:tabular-nums}
+pre{position:fixed;inset:0;background:#200917;color:#ffddce;padding:2em;overflow:auto;z-index:5;white-space:pre-wrap}
+</style>
+<canvas data-biome width="1920" height="1080"></canvas>
+<aside>
+<section><b>03　GLASS GLACIER</b><button id="play">Play</button>
+<output id="stamp"></output><input id="bar" type="range" min="0" max="38" step=".001" value="0">
+<select id="speed"><option value=".25">0.25×</option><option value=".5">0.5×</option><option value="1" selected>1.0×</option></select>
+<output id="stats"></output><button id="hide">Hide UI (H)</button></section>
+<details><summary>Cinema monitor　 /　 Beats & rendering</summary>
+<section id="beats"></section><section id="switches">
+<select id="quality"><option>Preview</option><option>Offline Export (Max)</option></select>
+</section></details></aside>
+<pre hidden></pre>
+<script>
+const BIOME_NUM = '03';
+const BIOME_TITLE = 'GLASS GLACIER';
+const duration = 38.0, fps = 30, nearPlane = 0.12, farPlane = 4500.0;
+const canvas=document.querySelector('canvas'), errorPanel=document.querySelector('pre');
+function fail(message){
+  errorPanel.hidden=false;
+  errorPanel.textContent=message;
+  throw Error(message);
+}
+window.onerror=(message,url,line)=>{if(errorPanel.hidden) fail(message+' at '+line)};
+const gl=canvas.getContext('webgl2',{alpha:false,antialias:false,preserveDrawingBuffer:true}) || fail('WebGL2 unavailable');
+const hdr=!!gl.getExtension('EXT_color_buffer_float');
+const {sin,cos,PI,sqrt,pow,abs,exp,min,max}=Math, tau=PI*2;
+const clamp=x=>min(1,max(0,x)), mix=(a,b,k)=>a+(b-a)*k;
+function smooth(a,b,x){let k=clamp((x-a)/(b-a));return k*k*(3-2*k)}
+const add=(a,b)=>a.map((v,i)=>v+b[i]), sub=(a,b)=>a.map((v,i)=>v-b[i]);
+const scale=(a,k)=>a.map(v=>v*k), dot=(a,b)=>a.reduce((s,v,i)=>s+v*b[i],0);
+const unit=a=>scale(a,1/(Math.hypot(...a)||1));
+const cross=([x,y,z],[a,b,c])=>[y*c-z*b,z*a-x*c,x*b-y*a];
+const blend=(a,b,k)=>a.map((v,i)=>mix(v,b[i],k));
+let seed=79123;
+function random(){seed=(Math.imul(seed,1664525)+1013904223)>>>0;return seed/4294967296}
+const field=Float32Array.from({length:65536},random);
+function noise(x,z){
+  const a=Math.floor(x),b=Math.floor(z),u=smooth(0,1,x-a),v=smooth(0,1,z-b);
+  function n(i,j){return field[(i&255)+256*(j&255)]}
+  return mix(mix(n(a,b),n(a+1,b),u),mix(n(a,b+1),n(a+1,b+1),u),v);
+}
+// Nonuniform cubic camera rails, with monotone tangents at reversals.
+function rail(keys,t){
+  let j=1;
+  while(j<keys.length-1 && keys[j][0]<t) j++;
+  const a=keys[j-1],b=keys[j],h=b[0]-a[0],s=clamp((t-a[0])/h);
+  return a.slice(1).map((v,k)=>{
+    const i=k+1,d=(b[i]-v)/h;
+    function slope(p,q){
+      if(!p||!q)return d;
+      const m=(q[i]-p[i])/(q[0]-p[0]);
+      return m*d>0?2*m*d/(m+d):0;
+    }
+    return mix(v,b[i],s*s*(3-2*s))+s*(1-s)*h*((1-s)*slope(keys[j-2],a)-s*slope(b,keys[j+1]));
+  });
+}
+const flight=[
+ [-2,-45,4,25],[0,-39,2.4,1],[2,-19,1.5,-26],[4,1,1.1,-60],[6.8,4,2,-112],
+ [8,-4,2.7,-128],[9.7,-21,1,-145],[10.2,-18,.46,-149],[11.7,0,.41,-150],
+ [13.2,18,1.5,-164],[13.53,21,3.8,-184],[13.85,20,0,-205],
+ [14.5,14,-7,-222],[15.7,4,-13,-234],[17.3,-9,-10,-244],[18.8,-1,-15,-258],
+ [20,12,-10,-271],[21.2,4,-6,-284],[21.8,2,-4,-285],[22.08,2,0,-285],
+ [23,9,14,-290],[24,19,31,-309],[25,16,45,-338],[26,0,62,-357],
+ [27,-23,78,-368],[28,-47,91,-371],[29.5,-61,96,-380],[30.8,-63,95,-395],
+ [31.8,-48,85,-437],[33,-8,65,-520],[34,-39,46,-612],[35.8,-72,26,-805],[38,25,8,-1080]
+];
+const orb=t=>rail(flight,t);
+const camera=[
+ [0,-46,3,-1,49,0],[2,-29,2.2,-18,47,-3],[4.5,-1,1.65,-56,44,0],
+ [6.8,-10,2.2,-94,44,1],[9,0,3.1,-111,44,0],[11,2,2.8,-116,44,0],
+ [12.6,5,2.4,-120,44,-2],[13.2,12,2.1,-144,48,-5],[13.65,19,4.6,-178,54,4],
+ [14.15,18,0,-207,54,7],[14.7,15,-9,-220,54,3],[15.7,11,-15,-229,54,-8],
+ [17.3,-3,-13,-237,54,9],[18.8,-9,-17,-253,54,6],[20,6,-14,-265,54,-9],
+ [21.2,10,-10,-280,54,1],[21.8,4,-10,-282,54,0],[22.05,2.4,-2.8,-280,54,0],[22.38,2,2.4,-279,56,0],
+ [23,4,8,-282,53,-6],[24,20,23,-297,51,-10],[25,24,36,-329,52,-9],
+ [26,13,55,-350,54,-6],[27,-10,72,-364,55,0],[28,-32,86,-365,53,3],
+ [29.5,-48,89,-364,48,0],[30.8,-56,94,-379,48,0],[31.8,-56,93,-425,62,-20],
+ [33,-14,73,-505,75,16],[34,-31,53,-597,82,20],[35.8,-79,30,-789,82,-19],[38,18,12,-1063,82,2]
+];
+let orbitYaw=0,orbitPitch=0,zoom=1;
+function view(t){
+  const c=rail(camera,t),p=orb(t);
+  let e=c.slice(0,3),target=p.slice();
+  target[1]+=smooth(1,5,t)*.85+smooth(22.25,23,t)*5*(1-smooth(26,29,t));
+  target=blend(target,[0,1.6,-150],smooth(5.8,8.8,t)*(1-smooth(12,13.5,t)));
+  if(flags.orbit.checked){
+    let d=sub(e,p),a=Math.atan2(d[0],d[2])+orbitYaw,b=max(-1.48,min(1.48,Math.asin(d[1]/Math.hypot(...d))+orbitPitch));
+    e=add(p,scale([sin(a)*cos(b),sin(b),cos(a)*cos(b)],Math.hypot(...d)*zoom));
+    target=p;
+  }
+  const f=unit(sub(target,e)),r=unit(cross(f,[0,1,0])),u=cross(r,f),bank=c[4]*PI/180;
+  return {eye:e,forward:f,right:add(scale(r,cos(bank)),scale(u,sin(bank))),up:add(scale(u,cos(bank)),scale(r,-sin(bank))),lens:Math.tan(c[3]*PI/360)};
+}
+// Closed rings share seam indices. Cross products carry twice the triangle area.
+let vertices=[],indices=[];
+function grid(nx,ny,sample,wrap=false,flip=false){
+  const base=vertices.length/7, cols=wrap?nx:nx+1;
+  for(let y=0;y<=ny;y++) for(let x=0;x<cols;x++){
+    vertices.push(...sample(x/nx,y/ny),0,0,0);
+    if(y===ny||x===nx)continue;
+    const a=base+y*cols+x,b=base+y*cols+(x+1)%cols,c=a+cols,d=b+cols;
+    if(flip) indices.push(a,c,b,b,c,d);
+    else indices.push(a,b,c,b,d,c);
+  }
+}
+function finishMesh(){
+  const data=new Float32Array(vertices);
+  for(let i=0;i<indices.length;i+=3){
+    let a=7*indices[i],b=7*indices[i+1],c=7*indices[i+2];
+    let x=data[b]-data[a],y=data[b+1]-data[a+1],z=data[b+2]-data[a+2];
+    let u=data[c]-data[a],v=data[c+1]-data[a+1],w=data[c+2]-data[a+2];
+    for(const j of [a,b,c]){
+      data[j+4]+=y*w-z*v;data[j+5]+=z*u-x*w;data[j+6]+=x*v-y*u;
+    }
+  }
+  for(let i=4;i<data.length;i+=7){
+    let m=Math.hypot(data[i],data[i+1],data[i+2])||1;
+    for(let k=0;k<3;k++)data[i+k]/=m;
+  }
+  const vao=gl.createVertexArray();
+  gl.bindVertexArray(vao);
+  gl.bindBuffer(gl.ARRAY_BUFFER,gl.createBuffer());
+  gl.bufferData(gl.ARRAY_BUFFER,data,gl.STATIC_DRAW);
+  for(let [id,size,offset] of [[0,3,0],[1,1,12],[3,3,16]]){
+    gl.enableVertexAttribArray(id);gl.vertexAttribPointer(id,size,gl.FLOAT,false,28,offset);
+  }
+  gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,gl.createBuffer());
+  gl.bufferData(gl.ELEMENT_ARRAY_BUFFER,new Uint32Array(indices),gl.STATIC_DRAW);
+  gl.bindVertexArray(null);
+  let count=indices.length;
+  vertices=[];indices=[];
+  return ()=>{gl.bindVertexArray(vao);gl.drawElements(gl.TRIANGLES,count,gl.UNSIGNED_INT,0);gl.bindVertexArray(null)};
+}
+function crags(x,z){
+  let h=0,w=.56;
+  for(let i=0;i<7;i++){
+    let r=1-abs(2*noise(x,z)-1);
+    h+=w*r*r;
+    [x,z]=[1.94*x+.67*z+7,1.94*z-.67*x+43];
+    w*=.52;
+  }
+  return h;
+}
+for(const [radius,height,phase] of [[570,185,0],[1080,345,9],[1880,490,16]]){
+  grid(1024,62,(s,v)=>{
+    const a=tau*s,r=radius*(.52+v*.88+.12*sin(7*a+phase)+.08*cos(a*13));
+    const x=r*sin(a),z=r*cos(a),h=crags(x/radius*4.7+phase,z/radius*4.7);
+    let slope=1-abs(v-.53)*2;
+    let y=height*((.35+noise(x/radius*4,z/radius*4+phase)*.68)*slope+.61*(h-.45)-.24);
+    if(phase===0)y*=1-.66*smooth(.68,.94,-cos(a));
+    y=y*smooth(0,.17,v)*smooth(1,.82,v);
+    if(phase<16)y*=smooth(75,240,abs(x)+max(0,z+180));
+    return [x,y-14,z-295,0];
+  },true,true);
+}
+function peak(x,z,r,h,deep){
+  grid(196,86,(s,v)=>{
+    let a=tau*s,b=r*(1-v),u=b*sin(a),w=b*cos(a);
+    let k=crags(u/r*3+x,w/r*3+z);
+    let y=-deep+(h+deep)*v+(k-.52)*h*.39*(1-v*v);
+    return [x+u*(.78+.2*sin(5*a)),y-55*(1-smooth(0,.12,v)),z+w,0];
+  },true,false);
+}
+peak(-26,-320,44,94,16);
+peak(-54,-349,34,81,15);
+peak(-17,-121,15,19,14);
+peak(106,-230,63,74,20);
+peak(-129,-183,84,112,24);
+// Keep the original crest samples, then wind the coast under the storm flight.
+grid(130,780,(s,row)=>{
+  const j=row*780,run=j<=500?j*1.08:540+(j-500)*300/280;
+  const z=-340-run,v=run/540,x=(s-.5)*110;
+  const coast=smooth(350,465,run);
+  const axis=mix(17+30*sin(v*8+.4),-65+.31*(run-465)+13*sin(run*.048),coast);
+  const h=mix((86*(1-v)+11)*smooth(0,.15,v),30-.044*(run-465)+4*sin(run*.08),coast);
+  return [x+axis,h-(abs(x)*1.32+12)+(crags(x*.036,z*.024)-.53)*22-8*smooth(580,675,run)-30*smooth(760,840,run)-30*smooth(42,55,abs(x)),z,0];
+});
+const rocks=finishMesh();
+const bergs=[
+ [-42,-32,12,14,12],[14,-47,13,11,11],[-20,-76,12,16,16],[31,-87,21,19,13],
+ [-48,-106,14,19,21],[46,-129,17,15,19],[-51,-166,22,23,20],[52,-181,20,17,11],
+ [1,-199,11,14,9],[40,-222,17,18,18],[-9,-220,13,13,11],[21,-250,18,15,21],
+ [-26,-251,15,19,16],[-10,-281,10,15,19],[22,-289,14,11,15],
+ [78,-57,22,19,16],[-86,-28,16,26,14],[92,-110,17,15,9],[-79,-268,28,17,16],
+ [105,-304,19,24,18],[-102,-336,18,24,11],[72,-370,23,22,19]
+];
+bergs.forEach(([x,z,w,l,h],id)=>{
+  const deep=14+random()*12;
+  grid(112,68,(s,v)=>{
+    let a=tau*s,dx=sin(a),dz=cos(a),q=(v-.55)/.45;
+    let r=q<0?pow(max(0,1-pow(-q*.81818,3)),.38):pow(max(0,1-q),.67);
+    r*=.91+.085*sin(3*a+id+v)+.055*cos(7*a-id)+.032*sin(13*a+id);
+    const u=dx*r,b=dz*r,f=crags(u*2+id,b*2);
+    let y=q<0?q*deep*.81818:q*h;
+    y+=smooth(0,.55,q)*h*(f-.45)*.51;
+    let scallop=noise(u*4+y*.13+id,b*4+y*.31);
+    const erosion=1-.12*scallop*scallop-.06*exp(-y*y*1.6)+.07*smooth(0,3,y)*f;
+    return [x+w*(u*erosion+.22*q*sin(id)),y,z+l*(b*erosion+.17*q*cos(id)),1];
+  },true,false);
+});
+// Broad glacial tongues descending the two distant valley shoulders.
+for(let sign of [-1,1]){
+  grid(80,110,(s,v)=>{
+    let u=(s-.5)*114;
+    let z=-355-v*288;
+    let x=sign*(147+v*107+18*sin(6*v))+u;
+    let flow=crags(u*.065,v*5);
+    return [x,8+v*v*95+flow*14-42*pow(abs(2*s-1),3)-22*(1-smooth(0,.08,v)),z,1];
+  });
+}
+const ice=finishMesh();
+
+
+// Static noise and typography are generated once in local memory.
+function texture(w,h,depth=false,bytes=null,float=hdr){
+  const t=gl.createTexture();
+  gl.bindTexture(gl.TEXTURE_2D,t);
+  gl.texImage2D(gl.TEXTURE_2D,0,depth?gl.DEPTH_COMPONENT24:float?gl.RGBA16F:bytes?gl.RGBA8:gl.SRGB8_ALPHA8,w,h,0,
+    depth?gl.DEPTH_COMPONENT:gl.RGBA,depth?gl.UNSIGNED_INT:float?gl.HALF_FLOAT:gl.UNSIGNED_BYTE,bytes);
+  for(const p of [gl.TEXTURE_MIN_FILTER,gl.TEXTURE_MAG_FILTER])gl.texParameteri(gl.TEXTURE_2D,p,depth?gl.NEAREST:gl.LINEAR);
+  for(const p of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(gl.TEXTURE_2D,p,gl.CLAMP_TO_EDGE);
+  return t;
+}
+const pixels=new Uint8Array(256*256*4);
+for(let i=0;i<field.length;i++){
+  pixels[i*4]=255*field[i];
+  pixels[i*4+1]=255*random();
+  pixels[i*4+2]=255*random();
+  let high=field[i]*4-field[(i+1)&65535]-field[(i-1)&65535]-field[(i+256)&65535]-field[(i-256)&65535];
+  pixels[i*4+3]=255*clamp(.5+high*.19);
+}
+const grain=texture(256,256,false,pixels,false);
+for(const p of [gl.TEXTURE_WRAP_S,gl.TEXTURE_WRAP_T])gl.texParameteri(gl.TEXTURE_2D,p,gl.REPEAT);
+gl.generateMipmap(gl.TEXTURE_2D);
+gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
+const card=document.createElement('canvas');
+card.width=2048; card.height=512;
+const ink=card.getContext('2d',{willReadFrequently:true});
+ink.fillStyle='white';ink.textAlign='center';
+ink.font='500 60px Arial';ink.letterSpacing='23px';
+ink.fillText('BIOME '+BIOME_NUM,1036,137);
+ink.fillRect(500,114,186,2);ink.fillRect(1362,114,186,2);
+ink.font='196px Georgia';ink.letterSpacing='21px';
+ink.fillText(BIOME_TITLE,1035,370,1950);
+const mask=ink.getImageData(0,0,2048,512).data;
+const lettering=texture(2048,512,false,mask,false);
+gl.generateMipmap(gl.TEXTURE_2D);
+gl.texParameteri(gl.TEXTURE_2D,gl.TEXTURE_MIN_FILTER,gl.LINEAR_MIPMAP_LINEAR);
+const frost=[];
+while(frost.length<110000){
+  let i=Math.floor(random()*1048576);
+  if(mask[i*4+3]>150)frost.push((i%2048)/2048,1-Math.floor(i/2048)/512);
+}
+const seeds=gl.createBuffer();
+gl.bindBuffer(gl.ARRAY_BUFFER,seeds);gl.bufferData(gl.ARRAY_BUFFER,new Float32Array(frost),gl.STATIC_DRAW);
+function target(w,h,depth=false,only=false){
+  const f=gl.createFramebuffer();gl.bindFramebuffer(gl.FRAMEBUFFER,f);
+  const color=only?null:texture(w,h),z=depth?texture(w,h,true):null;
+  if(color)gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.COLOR_ATTACHMENT0,gl.TEXTURE_2D,color,0);
+  else {gl.drawBuffers([gl.NONE]);gl.readBuffer(gl.NONE)}
+  if(z)gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.TEXTURE_2D,z,0);
+  if(gl.checkFramebufferStatus(gl.FRAMEBUFFER)!==gl.FRAMEBUFFER_COMPLETE)fail('Incomplete framebuffer '+w);
+  return {f,w,h,color,z};
+}
+const sunlight=target(2048,2048,true,true);
+let cube,cubeSize=0;
+const cubeFbo=gl.createFramebuffer();
+function shadowCube(size){
+  if(size===cubeSize)return;
+  if(cube)gl.deleteTexture(cube);
+  cubeSize=size;
+  cube=gl.createTexture();gl.bindTexture(gl.TEXTURE_CUBE_MAP,cube);
+  gl.texStorage2D(gl.TEXTURE_CUBE_MAP,1,gl.DEPTH_COMPONENT24,size,size);
+  for(const p of [gl.TEXTURE_MIN_FILTER,gl.TEXTURE_MAG_FILTER])gl.texParameteri(gl.TEXTURE_CUBE_MAP,p,gl.NEAREST);
+  gl.bindFramebuffer(gl.FRAMEBUFFER,cubeFbo);gl.drawBuffers([gl.NONE]);gl.readBuffer(gl.NONE);
+}
+const header=`#version 300 es
+precision highp float;
+precision highp int;
+precision highp sampler2D;
+precision highp samplerCube;
+uniform float t,lens,night,submerged,uOrbIntensity,radius;
+uniform vec3 eye,right,up,forward,ball,velocity;
+uniform bool mirror,polar,rays,solar,local,quality,dof;
+uniform vec2 size;
+uniform sampler2D grain,depthMap,source,second,third,letters,sunMap;
+uniform samplerCube orbMap;
+const float aspect=16./9., nearPlane=.12, farPlane=4500.;
+// Hardware sRGB storage preserves shadow detail on non-float targets.
+const float range=${hdr?'1.':'2.75'};
+const vec3 sun=vec3(.298,.122,-.9466);
+const vec3 cyan=vec3(.022,.79,1.);
+float sat(float x){return clamp(x,0.,1.);}
+float square(float x){return x*x;}
+float hash(vec2 p){
+  vec3 a=fract(p.xyx*vec3(.1031,.1030,.0973));
+  a+=dot(a,a.yzx+33.33);
+  return fract((a.x+a.y)*a.z);
+}
+float n(vec2 p){return textureLod(grain,(p+.5)/256.,0.).r;}
+float fb(vec2 p){
+  float f=0.,w=.51;
+  for(int i=0;i<5;i++){
+    f+=w*n(p);p=mat2(1.62,1.24,-1.24,1.62)*p+4.3;w*=.5;
+  }
+  return f;
+}
+float volume(vec3 p){
+  vec2 q=p.xz+vec2(37.,71.)*floor(p.y);
+  float v=fract(p.y);
+  return mix(n(q),n(q+vec2(37.,71.)),v*v*(3.-2.*v));
+}
+vec4 project(vec3 p){
+  vec3 d=p-eye;
+  float z=dot(forward,d);
+  return vec4(dot(right,d)/(aspect*lens),dot(up,d)/lens,
+  ((farPlane+nearPlane)*z-2.*farPlane*nearPlane)/(farPlane-nearPlane),z);
+}
+vec3 direction(vec2 uv){
+  vec2 xy=(uv*2.-1.)*lens;
+  return forward+right*xy.x*aspect+up*xy.y;
+}
+float depth(float z){return nearPlane/(1.-z*(1.-nearPlane/farPlane));}
+vec3 sunlightSpace(vec3 p){
+  vec3 a=normalize(cross(sun,vec3(0,1,0))),b=cross(a,sun);
+  vec3 d=p-vec3(0,12,-195);
+  return vec3(dot(d,a)/205.,dot(d,b)/139.,-dot(d,sun)/600.);
+}
+vec3 titlePoint(vec2 uv){return vec3((uv.x-.5)*40.,5.5+(uv.y-.5)*10.,-150.);}
+float sweep(float x){return t-10.2-x*2.68;}
+float caustic(vec3 p){
+  vec2 q=p.xz+p.y*vec2(.62,.93);
+  q+=.59*vec2(fb(q+t*.45),fb(q*1.44-t*.31));
+  float a=sin(q.x*2.+t+2.*sin(q.y-t*.67))+sin(q.y*3.+t*.83+sin(q.x*1.3));
+  float b=sin(q.y*4.1-t+sin(q.x*2.))+cos(q.x*3.+t*.65+sin(q.y*2.2));
+  return .64/(1.+a*a*85.)+.36/(1.+b*b*58.);
+}
+`;
+function program(name,vs,fs){
+  let p=gl.createProgram();
+  const numbered=s=>s.split('\n').map((l,i)=>(i+1)+'   '+l).join('\n');
+  for(const [type,body] of [[gl.VERTEX_SHADER,vs],[gl.FRAGMENT_SHADER,fs]]){
+    const s=gl.createShader(type),src=header+body;
+    gl.shaderSource(s,src);gl.compileShader(s);
+    if(!gl.getShaderParameter(s,gl.COMPILE_STATUS)) fail(name+(type===gl.VERTEX_SHADER?' vertex':' fragment')+'\n'+gl.getShaderInfoLog(s)+'\n'+numbered(src));
+    gl.attachShader(p,s);gl.deleteShader(s);
+  }
+  gl.linkProgram(p);
+  if(!gl.getProgramParameter(p,gl.LINK_STATUS))fail(name+' link\n'+gl.getProgramInfoLog(p)+'\nVertex\n'+numbered(header+vs)+'\nFragment\n'+numbered(header+fs));
+  let uniforms=[];
+  for(let i=0;i<gl.getProgramParameter(p,gl.ACTIVE_UNIFORMS);i++){
+    const u=gl.getActiveUniform(p,i);
+    uniforms.push([u.name.replace('[0]',''),gl.getUniformLocation(p,u.name),u.type]);
+  }
+  return (extra={})=>{
+    gl.useProgram(p);
+    let slot=0;
+    for(let [key,loc,type] of uniforms){
+      let v=extra[key]??state[key];
+      if(type===gl.SAMPLER_2D||type===gl.SAMPLER_CUBE){
+        gl.activeTexture(gl.TEXTURE0+slot);
+        gl.bindTexture(type===gl.SAMPLER_2D?gl.TEXTURE_2D:gl.TEXTURE_CUBE_MAP,v);
+        gl.uniform1i(loc,slot++);
+      }else if(type===gl.FLOAT_VEC3)gl.uniform3fv(loc,v);
+      else if(type===gl.FLOAT_VEC2)gl.uniform2fv(loc,v);
+      else if(type===gl.FLOAT)gl.uniform1f(loc,v);
+      else gl.uniform1i(loc,v);
+    }
+  };
+}
+const screen=`
+out vec2 uv;
+void main(){
+  uv=vec2((gl_VertexID<<1)&2,gl_VertexID&2);
+  gl_Position=vec4(uv*2.-1.,1.,1.);
+}`;
+const frag=`
+in vec2 uv;
+out vec4 color;
+`;
+const shadow=program('Light depth',`
+layout(location=0) in vec3 position;
+uniform bool pointLight;
+void main(){
+  gl_Position=pointLight?project(position):vec4(sunlightSpace(position),1.);
+}`,`void main(){}`);
+const visibility=`
+float sunVisible(vec3 p){
+  if(!solar)return 1.;
+  vec3 q=sunlightSpace(p)*.5+.5;
+  if(any(greaterThan(abs(q-.5),vec3(.499))))return 1.;
+  float v=0.;
+  for(int i=0;i<8;i++){
+    float a=float(i)*2.4;
+    v+=step(q.z-.00038,texture(sunMap,q.xy+vec2(cos(a),sin(a))*.00068).r);
+  }
+  return v*.125;
+}
+float orbVisible(vec3 p){
+  if(!local)return 1.;
+  vec3 d=p-ball;
+  float z=max(max(abs(d.x),abs(d.y)),abs(d.z));
+  float v=0.;
+  int count=quality?20:12;
+  for(int i=0;i<count;i++){
+    float a=float(i)*2.4;
+    vec3 offset=vec3(cos(a),sin(a),sin(a*2.))*.025;
+    v+=step(z-.065,depth(texture(orbMap,d+offset).r));
+  }
+  return v/float(count);
+}
+`;
+const skyPass=program('Polar sky',screen,frag+`
+vec3 aurora(vec3 d){
+  vec3 light=vec3(0);
+  if(d.y<.012)return light;
+  int steps=quality?84:48;
+  float jitter=fract(texture(grain,gl_FragCoord.xy/256.).a+t*102.);
+  vec2 bearing=normalize(d.xz);
+  float az=atan(bearing.x,-bearing.y);
+  float angle=az+.035*t;
+  float veil=.32+.58*n(vec2(angle*43.,t*.24))+.63*n(vec2(angle*286.,t*.37));
+  for(int i=0;i<steps;i++){
+    float heightSample=(float(i)+jitter)/float(steps);
+    float h=heightSample*(.38+.62*heightSample);
+    vec3 p=eye+d*((154.+h*341.-eye.y)/d.y);
+    vec2 q=vec2(angle,-length(p.xz-vec2(0,-330))*.003);
+    float a=q.x+.07*sin(q.y*3.+t*.16);
+    float bend=.34*sin(3.*a)+.16*sin(7.*a+t*.16)+.052*sin(17.*a)+.09*n(q*7.+t*.14);
+    float z=q.y+bend;
+    vec3 dist=abs(vec3(z+.67,z+1.47+.46*sin(a*4.),z+3.1-.64*cos(a*3.)));
+    float sheet=min(dist.x,min(dist.y,dist.z));
+    float softness=1.+.72*smoothstep(1.,3.,-q.y);
+    float base=h-.095-.072*sin(a*5.+t*.31)-.021*sin(9.*q.y);
+    float curtain=exp(-sheet*17./softness)/softness+.074*exp(-sheet*4.);
+    float folds=.36+.64*n(vec2(a*17.,t*.18))+.5*n(vec2(a*91.,q.y*13.+t*.42));
+    float strength=smoothstep(-.014,.009,base)*exp(-max(0.,base)*8.)*curtain*folds*veil;
+    vec3 dye=mix(vec3(.017,1.,.32),vec3(.012,.54,.74),smoothstep(.043,.21,base));
+    dye=mix(dye,vec3(.31,.042,.62),smoothstep(.17,.35,base));
+    light+=dye*strength*(.38+1.24*heightSample);
+  }
+  return light*(9./float(steps))*smoothstep(.025,.15,d.y);
+}
+void main(){
+  vec3 d=normalize(direction(uv));
+  float y=max(d.y,0.),mu=max(0.,dot(d,sun));
+  vec2 cloud=d.xz/(y+.032)*1.6;
+  float cirrus=fb(cloud*vec2(1.,4.)+vec2(.055*t,0));
+  vec3 dusk=mix(vec3(.67,.57,.54),vec3(.036,.092,.218),1.-exp(-y*4.4));
+  dusk+=vec3(1.,.43,.21)*pow(mu,17.)*(.33+2.1*exp(-y*7.));
+  dusk=mix(dusk,vec3(.32,.29,.36)+vec3(.97,.46,.23)*pow(mu,12.),smoothstep(.52,.83,cirrus)*.78);
+  dusk+=vec3(1.,.69,.37)*(.28*pow(mu,240.)+6.*smoothstep(.99992,.999956,mu));
+  vec3 sky=vec3(.002,.005,.02)+vec3(.035,.078,.13)*exp(-y*5.);
+  vec2 stars=vec2(atan(d.x,-d.z),asin(d.y))*400.;
+  float star=hash(floor(stars));
+  sky+=smoothstep(.988,1.,star)*exp(-32.*dot(fract(stars)-.5,fract(stars)-.5))*smoothstep(.02,.27,y);
+  if(polar&&night>0.)sky+=aurora(d);
+  color=vec4(mix(dusk,sky,night)/range,1.);
+}`);
+const world=program('Basalt and glacial ice',`
+layout(location=0) in vec3 position;
+layout(location=1) in float material;
+layout(location=3) in vec3 aNormal;
+out vec3 P,N;
+flat out float ice;
+void main(){
+  P=position;N=aNormal;ice=material;gl_Position=project(P);
+}`,visibility+`
+in vec3 P,N;
+flat in float ice;
+out vec4 color;
+float ggx(vec3 nrm,vec3 v,vec3 l,float rough,float f0){
+  vec3 h=normalize(l+v);
+  float nh=sat(dot(nrm,h)),nv=max(.001,dot(nrm,v)),nl=sat(dot(nrm,l));
+  float a2=pow(rough,4.),k=square(rough+1.)*.125;
+  float D=a2/(3.14159*square(nh*nh*(a2-1.)+1.));
+  float F=f0+(1.-f0)*pow(1.-sat(dot(v,h)),5.);
+  return min(6.,D*F*nl/(4.*mix(nv,1.,k)*mix(nl,1.,k)));
+}
+void main(){
+  if(mirror&&P.y<-.24)discard;
+  vec3 v=normalize(eye-P),g=normalize(N);
+  vec2 q=P.xz+P.y*vec2(.53,.88);
+  float dist=length(eye-P);
+  float silt=fb(q*.42);
+  vec2 strata=P.xz*.87+P.y*vec2(.18,.12);
+  float cracks=abs(fb(strata*2.)-.51);
+  float ledges=fb(q*vec2(.32,2.6)+silt)+.32*fb(q*6.);
+  float relief=ice>.5?.18*square(fb(q*.79))+.013*fb(q*7.):.43*cracks+.28*ledges;
+  vec3 dx=dFdx(P),dy=dFdy(P);
+  vec3 r1=cross(dy,g),r2=cross(g,dx);
+  float det=dot(dx,r1);
+  vec3 normal=normalize(g-sign(det)*(r1*dFdx(relief)+r2*dFdy(relief))/(abs(det)+.000001));
+  vec3 nrm=normalize(mix(normal,g,.49+.42*smoothstep(25.,450.,dist)));
+  float snow=smoothstep(.55,.78,nrm.y+(ledges-.65)*.51+(silt-.5)*.4+.09)*smoothstep(1.,6.,P.y);
+  float ao=.44+.56*smoothstep(.08,.75,silt+cracks);
+  float facing=sat(dot(nrm,v));
+  vec3 rock=mix(vec3(.003,.005,.009),vec3(.019,.027,.041),sat(ledges-.2));
+  float thin=sat(.36+.55*(1.-facing)+.58*(silt-.5)+P.y*.021);
+  vec3 glass=mix(vec3(.002,.051,.12),vec3(.31,.83,.93),thin*thin);
+  glass*=.63+.57*smoothstep(-2.,6.,P.y);
+  vec3 albedo=mix(mix(rock,glass,ice),vec3(.81,.9,1.)*(.82+.26*silt),snow);
+  float rough=mix(mix(.38,.05+.13*silt,ice),.73,snow);
+  float f0=mix(.04,.018,ice);
+  float shade=sunVisible(P+g*.15);
+  vec3 bounce=polar?vec3(.08,.24,.20):vec3(0);
+  vec3 ambient=mix(vec3(.23,.405,.66),vec3(.049,.089,.19)+bounce*.43,night);
+  vec3 key=mix(vec3(2.1,1.09,.72),vec3(.11,.21,.34),night);
+  float nl=sat(dot(nrm,sun));
+  vec3 lit=albedo*(ambient*ao*(.56+.44*sat(nrm.y))+key*shade*nl);
+  lit+=key*shade*ggx(nrm,v,sun,rough,f0);
+  vec3 ref=reflect(-v,nrm);
+  lit+=ambient*(.34+sat(ref.y))*(f0+(1.-f0)*pow(1.-facing,5.))*(1.-rough);
+  lit+=ice*(1.-snow)*thin*thin*vec3(.032,.19,.23)*(1.-night*.7);
+  float under=(1.-smoothstep(-1.8,.35,P.y))*mix(.16,1.,submerged);
+  float lace=P.y<.35?caustic(P):0.;
+  lit=mix(lit,glass*vec3(.11,.81,.89)*(.25+thin+lace*1.19)*exp(min(0.,P.y)*.063)*ice,under);
+  vec3 delta=ball-P;
+  float d2=dot(delta,delta);
+  if(d2<625.){
+    vec3 l=normalize(delta);
+    lit+=cyan*uOrbIntensity*orbVisible(P+g*.07)*(albedo*(.14+.86*sat(dot(l,nrm)))+ggx(nrm,v,l,rough,f0))*(1.-smoothstep(350.,625.,d2))/(1.+d2);
+  }
+  float air=1.-exp(-dist*.00132);
+  lit=mix(lit,mix(vec3(.22,.28,.38)+vec3(.4,.14,.06)*pow(sat(dot(-v,sun)),12.),vec3(.019,.048,.083),night),air);
+  // Allow the title plane to read against the shaded far shore.
+  lit*=1.-.51*smoothstep(6.1,8.,t)*(1.-smoothstep(11.8,13.4,t))*smoothstep(24.,57.,dist);
+  color=vec4(lit/range,1.);
+}`);
+const water=program('Lagoon and Snell window',screen,frag+`
+void main(){
+  vec3 ray=direction(uv),d=normalize(ray);
+  float z=(eye.y>=0.?-1.:1.)*max(.022,abs(eye.y))/ray.y;
+  if(z<0.||z>farPlane)discard;
+  z=max(nearPlane,z);
+  vec3 p=eye+z*ray;
+  float ring=length(p.xz-vec2(20,-205)),age=t-13.85;
+  float ripple=sin(ring*9.-21.*age)*exp(-square((ring-3.4*age)*1.6))*smoothstep(0.,.12,age);
+  vec2 q=p.xz*vec2(.87,3.3);
+  vec2 wind=vec2(t*.48,-t*.34);
+  vec2 wave=texture(grain,(q+wind)/256.).rg-.5;
+  wave+=.47*(texture(grain,(q*4.-wind)/256.).rg-.5);
+  wave+=.28*(texture(grain,(q*12.+wind*3.)/256.).rg-.5);
+  wave+=ripple*1.4;
+  vec3 N=normalize(vec3(wave.x*.06,1.,wave.y*.052));
+  float fresnel=.02+.98*pow(1.-sat(abs(dot(d,N))),5.);
+  vec3 c;
+  if(eye.y>=0.){
+    vec3 reflected=mix(vec3(.12,.21,.36),vec3(.013,.05,.09),night);
+    if(mirror)reflected=texture(source,uv+wave*vec2(.006,.016)).rgb*range;
+    c=mix(vec3(.001,.005,.015),reflected,.065+.54*fresnel);
+    float spec=pow(sat(dot(reflect(d,N),sun)),1800.);
+    c+=vec3(1.,.59,.28)*spec*.8*(1.-night);
+    vec2 trail=p.xz-ball.xz;
+    float along=-dot(trail,normalize(velocity.xz+vec2(.0001)));
+    float across=length(trail+along*normalize(velocity.xz+vec2(.0001)));
+    float wake=exp(-abs(across-.16*along)*6.-.32*abs(along))*smoothstep(-.3,.1,along);
+    c+=cyan*(wake*(1.+caustic(p))*exp(-abs(ball.y)*1.6)+.24/(.32+dot(p-ball,p-ball)));
+    c+=vec3(.3,.68,.86)*abs(ripple);
+  }else{
+    float window=smoothstep(.635,.69,dot(d,N)+wave.x*.09);
+    c=mix(vec3(.005,.058,.107),vec3(.27,.72,.87),window);
+    c*=.55+.6*n(q*.27+wind)+caustic(p)*.57;
+    c+=vec3(.47,.83,1.)*exp(-abs(dot(d,N)-.66)*61.);
+  }
+  float uncover=smoothstep(22.035,22.205,t)*(1.-smoothstep(22.21,22.31,t));
+  float clarity=uncover*smoothstep(-.17,.11,d.y+.055*wave.x);
+  if(clarity>.98)discard;
+  gl_FragDepth=mix((1.-nearPlane/z)/(1.-nearPlane/farPlane),1.-nearPlane/10.,smoothstep(0.,.1,clarity));
+  color=vec4(c/range,1.-clarity);
+}`);
+const quad=`
+out vec2 st;
+vec2 corner(){return vec2((gl_VertexID<<1)&2,gl_VertexID&2);}
+`;
+const title=program('Mirror letterpress',quad+`
+void main(){
+  st=corner();
+  gl_Position=project(titlePoint(st));
+}`,`
+in vec2 st;
+out vec4 color;
+void main(){
+  if(any(greaterThan(abs(st-.5),vec2(.5))))discard;
+  float age=sweep(st.x);
+  vec2 f=st;
+  f.y-=max(0.,age)*.19;
+  float mask=texture(letters,vec2(f.x,1.-f.y)).a;
+  float a=smoothstep(6.8,7.85,t)*(1.-smoothstep(-.03,.26,age+.12*(fb(st*75.)-.5)))*mask;
+  color=vec4(vec3(.89,.95,1.)*1.32*(mirror?.62:1.)/range,a);
+}`);
+const sphere=program('Liquid light',quad+`
+uniform float orbSpeed;
+void main(){
+  st=vec2((gl_VertexID & 1)*2-1,(gl_VertexID >> 1)*2-1)*2.4;
+  vec2 heading=vec2(dot(velocity,right),dot(velocity,up));
+  float stretchAmt=min(.18,max(0.,orbSpeed-12.)*.0032);
+  vec2 stretched=st+heading*dot(st,heading)*stretchAmt;
+  gl_Position=project(ball+radius*(right*stretched.x+up*stretched.y));
+}`,`
+in vec2 st;
+out vec4 color;
+void main(){
+  float r=length(st);
+  float aa=max(fwidth(r),.0045);
+  float bodyMask=1.-smoothstep(1.-aa*1.5,1.+aa*1.5,r);
+  float rBody=min(r,.999);
+  vec3 normal=vec3(st,sqrt(max(0.,1.-rBody*rBody)));
+  float swirl=fb(st*3.4+vec2(t*.77,t*.42)+normal.z*1.7);
+  float rim=smoothstep(.61,1.,r)*(.34+swirl);
+  float crescent=exp(-abs(r-.69-.13*swirl)*23.)*sat(-st.y*2.);
+  float glint=pow(sat(dot(normal,normalize(vec3(-.4,.56,.78)))),80.);
+  vec3 core=exp(-r*r*3.8)*vec3(2.8,4.2,5.2);
+  vec3 plasma=vec3(.05,1.35,2.6)*(.19+swirl*swirl+rim);
+  float fresnel=pow(1.-normal.z,2.);
+  float rimFade=1.-smoothstep(.86,1.,r);
+  vec3 bodyColor=core+plasma+vec3(.53,1.5,1.9)*(.52*crescent+glint+1.85*rimFade*fresnel);
+  vec3 corona=cyan*(.42*exp(-3.4*max(0.,r-.88))+.10*exp(-1.15*r*r))
+              *smoothstep(.85,.88,r)*(1.-smoothstep(1.4,2.4,r));
+  float fade=1.-smoothstep(36.4,37.35,t);
+  vec3 outRGB=(bodyColor*bodyMask+corona)*fade;
+  float outAlpha=bodyMask*fade;
+  color=vec4(outRGB/range,outAlpha);
+}`);
+const ribbon=program('Plasma wake',`
+uniform vec3 path[65];
+out float s,side;
+out vec3 pos;
+void main(){
+  int i=gl_VertexID/2;
+  s=float(i)/64.;
+  side=float(gl_VertexID%2)*2.-1.;
+  vec3 axis=normalize(path[max(0,i-1)]-path[min(i+1,64)]+vec3(.0001));
+  vec3 across=normalize(cross(axis,eye-path[i]));
+  float curl=(n(vec2(s*7.-t*1.6,t*.63))-n(vec2(s*7.-t*1.6+.42,t*.63)))*sin(3.141593*s);
+  float climb=smoothstep(22.6,23.4,t)*(1.-smoothstep(27.,28.,t));
+  pos=path[i]+across*radius*(side*.68*mix(1.,.06,s)+curl*(.18+.81*climb));
+  gl_Position=project(pos);
+}`,`
+in float s,side;
+in vec3 pos;
+out vec4 color;
+void main(){
+  float a=pow(max(0.,1.-s),2.2)*exp(-4.*side*side)*smoothstep(.48,4.,distance(eye,pos))*smoothstep(0.,.055,s);
+  color=vec4(cyan*(1.26+submerged*caustic(pos))/range,a*(1.-smoothstep(36.4,37.35,t)));
+}`);
+const particles=program('Frost, marine snow, silver bubbles and spray',`
+layout(location=2) in vec2 seedUV;
+uniform int kind;
+uniform vec3 history[64];
+out float alpha;
+out vec3 dye;
+void main(){
+  float id=float(gl_VertexID);
+  vec3 r=vec3(hash(vec2(id,7)),hash(vec2(id,64)),hash(vec2(id,29)));
+  float a=r.y*6.283185,life=0.,width=.018;
+  vec3 p=vec3(0);
+  dye=vec3(.58,.88,1.);
+  alpha=1.;
+  if(kind==0){
+    life=sweep(seedUV.x)-r.x*.17;
+    p=titlePoint(seedUV);
+    p.y+=life*(1.4+4.*r.y);
+    p.x+=life*(sin(p.y*1.5+life)+r.z*2.);
+    p.z+=life*(r.x-.5)*4.;
+    alpha=smoothstep(0.,.09,life)*(1.-smoothstep(.08,1.12,life))*(.13+.8*pow(r.z,8.));
+    width=.017+.027*r.z;
+    if(r.z<.12){width=.23;alpha*=.11;}
+  }else if(kind==1){
+    life=r.x*3.6;
+    float index=62.*r.x;
+    p=mix(history[int(index)],history[int(index)+1],fract(index));
+    p+=vec3(cos(a),0,sin(a))*(.12+life*.42)*r.z;
+    p.y+=life*(.48+r.z)+sin(a)*.24;
+    width=.009+.042*r.z*r.z;
+    alpha=.64*smoothstep(.01,.14,life)*(1.-smoothstep(2.,3.6,life))*(1.-smoothstep(-.5,0.,p.y))*smoothstep(13.85,14.,t-life);
+  }else if(kind==2){
+    p=vec3(-29,-26,-304)+r*vec3(66,26,96);
+    p+=vec3(sin(t*.51+a),t*.068,cos(t*.3+a));
+    alpha=.63*submerged*exp(-.068*distance(p,eye));
+    width=.013+r.y*.018;
+  }else if(kind==3||kind==4){
+    bool breach=kind==4;
+    life=(t-(breach?22.08:13.85))*(breach?.75:1.)-.099*r.x;
+    p=breach?vec3(2,0,-285):vec3(20,0,-205);
+    p.xz+=vec2(cos(a),sin(a))*(.14+r.x*.26+life*(2.+r.z*7.));
+    p.y+=life*((breach?23.:8.)*(.36+.64*r.x)-9.*life);
+    alpha=smoothstep(0.,.04,life)*(1.-smoothstep(.46,1.29,life))*step(0.,p.y);
+    width=.005+.025*pow(r.z,4.);
+    dye*=1.04;
+    if(breach){
+      float fan=.5+.5*sin(a*11.+1.4*sin(a*5.));
+      float jet=life*(3.+6.*r.z);
+      p.xz=vec2(2,-285)+vec2(cos(a),sin(a))*(.32+jet);
+      p.y=life*(9.+11.*fan+10.*r.x-18.*life);
+      float plume=step(.84,r.z);
+      width=mix(.004+.014*r.z,.14+.32*life,plume);
+      dye=mix(vec3(.53,1.35,1.58),vec3(1.84,2.14,2.6),r.x);
+      alpha*=mix(.63,.016,plume)*smoothstep(0.,.38,p.y);
+    }
+  }else{
+    float z=-370.-r.x*500.;
+    float axis=17.+30.*sin((-z-340.)/540.*8.+.4);
+    life=fract(r.y+t*.59);
+    p=vec3(axis+life*22.,90.+(z+340.)*.17+life*7.+r.z*5.,z);
+    width=.25+r.z*.86;
+    alpha=.035*sin(life*3.14159);
+  }
+  gl_Position=project(p);
+  if(kind==3||kind==4)alpha*=smoothstep(.5,2.4,gl_Position.w);
+  gl_PointSize=clamp(width*size.y/(lens*max(.12,gl_Position.w)),1.,kind==3?14.:66.);
+  if(alpha<=0.)gl_Position=vec4(2,2,2,1);
+}`,`
+in vec3 dye;
+in float alpha;
+uniform int kind;
+out vec4 color;
+void main(){
+  vec2 q=gl_PointCoord*2.-1.;
+  float r=length(q);
+  float value=exp(-4.*r*r);
+  if(kind==1||kind==3){
+    value=(.12+.65*smoothstep(.56,.92,r)+exp(-40.*dot(q+.38,q+.38)))*(1.-smoothstep(.84,1.,r));
+  }
+  if(kind==4&&alpha>.024)value+=.56*exp(-16.*dot(q+.19,q+.19));
+  color=vec4(dye/range,value*alpha);
+}`);
+// Integrate density to the first opaque depth and retain transmittance in alpha.
+const fogPass=program('Glacial scattering',screen,frag+`
+void main(){
+  float z=depth(texture(depthMap,uv).r);
+  vec3 ray=direction(uv),d=normalize(ray);
+  float travel=min(440.,length(ray)*z);
+  int steps=quality?64:32;
+  float stepLength=mix(travel,min(travel,75.),submerged)/float(steps);
+  float seed=fract(texture(grain,gl_FragCoord.xy/256.).a+t*102.);
+  vec3 light=vec3(0);
+  float trans=1.;
+  float phase=.64/pow(1.36-1.2*dot(d,sun),1.5);
+  for(int i=0;i<steps;i++){
+    vec3 p=eye+d*((float(i)+seed)*stepLength);
+    if(submerged>0.){
+      vec2 top=p.xz+p.y*vec2(.57,-.29);
+      float beam=n(top*.38+t*.28)*n(top*.94-t*.17);
+      float vis=solar?step(sunlightSpace(p).z*.5+.499,texture(sunMap,sunlightSpace(p).xy*.5+.5).r):1.;
+      float shaft=rays?pow(beam,3.)*(.45+.55*vis):0.;
+      light+=vec3(.08,.53,.73)*shaft*trans*stepLength*.48*exp(min(0.,p.y)*.086)*submerged;
+      trans*=exp(-.067*stepLength*submerged);
+    }
+    if(submerged<1.){
+      float bank=smoothstep(35.,37.35,t);
+      float density=volume(p*.026+vec3(.17*t,0,0));
+      float haze=.0024*exp(-abs(p.y-3.)*.092)*smoothstep(.35,.86,density);
+      float storm=0.,silver=0.;
+      if(t>35.2){
+        vec3 cell=p*vec3(.023,.037,.021)+vec3(.34*t,-.1*t,0.);
+        float cloud=.56*volume(cell)+.29*volume(cell*2.31+density)+.15*volume(cell*5.3);
+        float bankEdge=smoothstep(790.,947.,-p.z+68.*(cloud-.5));
+        storm=smoothstep(35.2,36.6,t)*bankEdge*smoothstep(.33,.77,cloud+.11*bank)*.083;
+        float shade=volume(cell+vec3(.24,.64,-.2));
+        silver=smoothstep(.29,.79,cloud+.44*(cloud-shade)+.003*(p.y-22.));
+      }
+      float opacity=1.-exp(-(haze+storm)*stepLength*(1.-submerged));
+      vec3 sc=sunlightSpace(p)*.5+.5;
+      float visibility=solar?step(sc.z-.00055,texture(sunMap,sc.xy).r):1.;
+      vec3 scatter=mix(vec3(.43,.54,.72)+visibility*phase*vec3(.057,.028,.017),vec3(.026,.065,.095),night);
+      vec3 stormLight=mix(vec3(.008,.016,.032),vec3(.045,.075,.115),silver);
+      light+=trans*opacity*mix(scatter,stormLight,sat(storm*85.));
+      trans*=1.-opacity;
+    }
+  }
+  color=vec4(light,mix(trans,1.,submerged));
+}`);
+const resolve=program('Lens and temporal accumulation',screen,frag+`
+uniform sampler2D previous;
+uniform float weight,focus;
+vec3 scene(vec2 p){return texture(source,p).rgb*range;}
+void main(){
+  float crossing=1.-smoothstep(0.,.127,abs(t-14.15));
+  float breachLens=1.-smoothstep(0.,.045,abs(t-22.21));
+  vec2 p=uv;
+  p.y+=(crossing*.022+breachLens*.009)*sin(uv.x*25.+t*23.);
+  float z=depth(texture(depthMap,p).r);
+  vec3 c=scene(p);
+  float coc=min(.012,abs(1./z-1./focus)*.013);
+  if(dof&&coc>.00065){
+    for(int i=1;i<=12;i++){
+      float a=float(i)*2.4;
+      c+=scene(p+vec2(cos(a)/aspect,sin(a))*coc*sqrt(float(i)/12.));
+    }
+    c/=13.;
+  }
+  vec4 fog=texture(second,p);
+  if(!quality){
+    vec4 sum=vec4(0);
+    float w=0.;
+    for(int i=0;i<4;i++){
+      vec2 pixel=p+(vec2(i%2,i/2)-.5)/vec2(textureSize(second,0));
+      float other=depth(texture(depthMap,pixel).r);
+      float k=1./(1.+abs(other-z)*6.);
+      sum+=texture(second,pixel)*k;
+      w+=k;
+    }
+    fog=sum/max(w,.00001);
+  }
+  vec3 ray=direction(p);
+  float travel=z*length(ray);
+  vec3 waterTint=mix(vec3(.015,.16,.28),vec3(.004,.025,.065),smoothstep(0.,20.,-eye.y-9.*normalize(ray).y));
+  vec3 transmission=exp(-vec3(.129,.064,.043)*travel);
+  // The transparent orb leaves scene depth intact. Absorb its light over the
+  // distance to the billboard, even when the opaque background is far away.
+  if(submerged>0.){
+    float plane=dot(ball-eye,forward);
+    float radial=length(eye+ray*plane-ball)/radius;
+    float footprint=(1.-smoothstep(.93,1.21,radial))*step(nearPlane,plane)*step(plane,z);
+    transmission=mix(transmission,exp(-vec3(.129,.064,.043)*focus),footprint);
+  }
+  vec3 ocean=mix(waterTint,c,transmission)+fog.rgb;
+  c=mix(c*mix(fog.a,1.,submerged)+fog.rgb*(1.-submerged),ocean,submerged);
+  if(t<.58){
+    vec2 cloudUV=uv*vec2(3.8,3.1)+vec2(3.7*t,-.36*t);
+    vec2 drift=vec2(fb(cloudUV*.91),fb(cloudUV*1.24+17.))-.5;
+    vec2 curl=cloudUV+drift*1.36;
+    float body=fb(curl);
+    float billowingCurlFbm=smoothstep(.24,.74,body*.79+.21*fb(curl*3.8+t));
+    float cold=smoothstep(0.,.20,t);
+    vec3 tint=mix(vec3(1.15,.88,.54),vec3(.75,.96,1.35),cold);
+    float backlight=smoothstep(.26,.84,fb(curl+vec2(.22,.13)));
+    vec3 air=tint*(.55+.75*billowingCurlFbm)*(.47+.88*backlight);
+    air+=tint*.21*pow(n(cloudUV*vec2(2.3,74.)+t*8.),5.);
+    float boundary=uv.x+.29*drift.y+.18*(body-.5)+.052*sin(uv.y*8.+t*12.);
+    float reveal=smoothstep(-.21,.21,boundary-mix(1.52,-.52,clamp((t-.14)/.42,0.,1.)));
+    c=mix(air,c,reveal);
+  }
+  vec3 old=weight==1.?vec3(0):texture(previous,uv).rgb;
+  color=vec4(mix(old,c/range,weight),1.);
+}`);
+const kawase=program('Kawase pyramid',screen,frag+`
+void main(){
+  vec2 a=1.17/vec2(textureSize(source,0)),b=a*vec2(1,-1);
+  color=.25*(texture(source,uv+a)+texture(source,uv-a)+texture(source,uv+b)+texture(source,uv-b));
+}`);
+const grade=program('Photographic finish',screen,frag+`
+uniform sampler2D wide,meter;
+uniform float frame;
+uniform int shutterSamples;
+vec3 aces(vec3 x){
+  return clamp((x*(2.51*x+.03))/(x*(2.43*x+.59)+.14),0.,1.);
+}
+float streak(vec2 coord,float scale,float speed,float slant,float len){
+  vec2 p=vec2(coord.x+coord.y*slant,coord.y)*vec2(aspect,1.)*scale;
+  p.y+=t*speed;
+  vec2 id=floor(p),f=fract(p);
+  float seed=hash(id);
+  float x=abs(f.x-.13-.74*hash(id+29.));
+  
+  float coverage=0.;
+  for(int i=0;i<shutterSamples;i++){
+    float phase=(float(i)+hash(id+float(i)))/float(shutterSamples)-.5;
+    coverage+=1.-smoothstep(.01,len,abs(f.y-.5+phase*speed*(110./10800.)));
+  }
+  float shape=t<.58?1.-smoothstep(.002,.008+scale/size.y,x):1.-smoothstep(.004,.014+scale/size.y,x);
+  if(scale<20.)shape+=.28*exp(-square(x/.045));
+  return shape*coverage/float(shutterSamples)*smoothstep(t<.58?.72:.45,1.,seed);
+}
+void main(){
+  vec3 c=texture(source,uv).rgb;
+  vec3 bloom=texture(second,uv).rgb*.043+texture(third,uv).rgb*.065+texture(wide,uv).rgb*.064;
+  float luma=dot(texture(meter,vec2(.5)).rgb*range,vec3(.2126,.7152,.0722));
+  float exposure=clamp(.56/sqrt(.16+luma),.69,1.37);
+  vec2 v=uv-.5;
+  c=pow(aces((c+bloom)*range*exposure*(1.-dot(v,v)*.38)),vec3(.454545));
+  if(t<.58){
+    float snow=streak(uv.yx,62.,71.,-.16,.45)+streak(uv.yx,112.,48.,-.23,.39);
+    c+=snow*mix(vec3(.30,.24,.15),vec3(.39,.43,.49),smoothstep(0.,.2,t))*(1.-smoothstep(.28,.58,t));
+  }
+  if(t>35.7){
+    vec2 q=uv*vec2(4.,3.)+vec2(t*.31,t*.13);
+    float clouds=fb(q+vec2(fb(q*1.7-t*.27),fb(q+17.))*.86);
+    float cover=smoothstep(36.03,37.45,t+(clouds-.5)*.61*(1.-smoothstep(36.8,37.45,t)));
+    vec3 mist=mix(vec3(5,10,20),vec3(12,23,41),smoothstep(.27,.77,clouds))/255.;
+    mist+=vec3(.014,.021,.032)*uv.y*uv.y*(.35+clouds);
+    c=mix(c,mist,cover);
+    float rain=0.;
+    for(int i=0;i<4;i++){
+      float layer=float(i);
+      rain+=streak(uv,18.+layer*14.,48.+layer*5.,-.196-.012*layer,.48-.066*layer)*(.91-.161*layer);
+    }
+    c+=vec3(.55,.78,1.)*.65*rain*smoothstep(35.8,37.3,t);
+  }
+  vec2 noiseUV=(gl_FragCoord.xy+vec2(frame*17.,frame*43.))/256.;
+  vec4 a=texture(grain,noiseUV);
+  float dither=a.a-texture(grain,noiseUV+.47).a;
+  c+=(dither/255.+(a.g-a.b)*.009)*smoothstep(0.,.12,t);
+  color=vec4(c,1.);
+}`);
+const flags={};
+for(const [key,label] of Object.entries({type:'3D Biome Title',polar:'Aurora Borealis',rays:'Underwater Rays',solar:'Sun Shadows',dof:'DOF Bokeh',blur:'Motion Blur',orbit:'Free Orbit Inspect'})){
+  let item=document.createElement('label'),input=document.createElement('input');
+  input.type='checkbox';input.checked=key!=='orbit';flags[key]=input;
+  item.append(input,label);document.querySelector('#switches').append(item);
+}
+const $=s=>document.querySelector('#'+s);
+let state={},buffers=[],main,reflection,fog,accum,pyramid,config='';
+function prepare(w,h,quality){
+  const key=[w,h,quality].join();
+  if(key===config)return;
+  config=key;
+  for(let b of buffers){
+    gl.deleteTexture(b.color);gl.deleteTexture(b.z);gl.deleteFramebuffer(b.f);
+  }
+  buffers=[];
+  function make(x,y,depth){
+    const b=target(x,y,depth);
+    buffers.push(b);return b;
+  }
+  main=make(w,h,true);
+  reflection=make(w,h,true);
+  fog=quality?make(w,h):make(w/2,h/2);
+  accum=[make(w,h),make(w,h)];
+  pyramid=[];
+  while(w>1||h>1){
+    w=max(1,w>>1);h=max(1,h>>1);pyramid.push(make(w,h));
+  }
+  shadowCube(quality?1024:512);
+}
+function bind(b){
+  gl.bindFramebuffer(gl.FRAMEBUFFER,b.f);
+  gl.viewport(0,0,b.w,b.h);state.size=[b.w,b.h];
+}
+function full(use,extra){
+  use(extra);gl.drawArrays(gl.TRIANGLES,0,3);
+}
+function solids(){rocks();ice()}
+function renderShadows(){
+  gl.enable(gl.DEPTH_TEST);gl.depthMask(true);
+  gl.colorMask(false,false,false,false);
+  if(state.solar){
+    bind(sunlight);gl.clear(gl.DEPTH_BUFFER_BIT);shadow({pointLight:false});solids();
+  }
+  if(state.local){
+    bind({f:cubeFbo,w:cubeSize,h:cubeSize});
+    const directions=[[1,0,0],[-1,0,0],[0,1,0],[0,-1,0],[0,0,1],[0,0,-1]];
+    for(let i=0;i<6;i++){
+      const forward=directions[i],up=i===2?[0,0,1]:i===3?[0,0,-1]:[0,-1,0];
+      gl.framebufferTexture2D(gl.FRAMEBUFFER,gl.DEPTH_ATTACHMENT,gl.TEXTURE_CUBE_MAP_POSITIVE_X+i,cube,0);
+      gl.clear(gl.DEPTH_BUFFER_BIT);
+      shadow({pointLight:true,eye:state.ball,forward,up,right:cross(forward,up),lens:1});
+      solids();
+    }
+  }
+  gl.colorMask(true,true,true,true);
+}
+function motes(kind,count){
+  particles({kind});
+  gl.drawArrays(gl.POINTS,0,count);
+}
+function drawView(camera,reflected){
+  let {t,ball}=state;
+  Object.assign(state,camera,{mirror:reflected});
+  bind(reflected?reflection:main);
+  gl.clear(gl.DEPTH_BUFFER_BIT);
+  gl.disable(gl.DEPTH_TEST);
+  full(skyPass);
+  gl.enable(gl.DEPTH_TEST);
+  world();solids();
+  if(!reflected){
+    if(t>22.035&&t<22.31){
+      gl.depthMask(false);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+    }
+    full(water,{source:reflection.color,mirror:t<14.3});
+    gl.depthMask(true);
+  }
+  gl.enable(gl.BLEND);gl.depthMask(false);
+  gl.blendFunc(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA);
+  if(flags.type.checked&&t>=6.8&&t<13.4)full(title);
+  gl.blendFunc(gl.SRC_ALPHA,gl.ONE);
+  if(flags.type.checked&&t>10&&t<14){
+    gl.bindBuffer(gl.ARRAY_BUFFER,seeds);
+    gl.enableVertexAttribArray(2);gl.vertexAttribPointer(2,2,gl.FLOAT,false,0,0);
+    motes(0,55000);gl.disableVertexAttribArray(2);
+  }
+  if(!reflected){
+    if(t>13.85&&t<22.6){motes(1,3500);motes(2,12500)}
+    if(t>13.85&&t<15.3)motes(3,1900);
+    if(t>22.08&&t<24.2)motes(4,4500);
+    if(t>30&&t<37)motes(5,6700);
+  }
+  if(!reflected||ball[1]>0){
+    ribbon();gl.drawArrays(gl.TRIANGLE_STRIP,0,130);
+    if(t<37.35){
+      gl.enable(gl.DEPTH_TEST);
+      gl.depthMask(false);
+      gl.enable(gl.BLEND);
+      gl.blendFunc(gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+      sphere();
+      gl.drawArrays(gl.TRIANGLE_STRIP,0,4);
+    }
+  }
+  gl.disable(gl.BLEND);gl.depthMask(true);gl.disable(gl.DEPTH_TEST);
+}
+function sample(t,quality,index){
+  const camera=view(t),ball=orb(t),submerged=1-(t>21.9&&t<23.2?smooth(-1.85,.6,camera.eye[1]):smooth(-.12,.08,camera.eye[1]));
+  const history=[],path=[];
+  for(let i=0;i<=64;i++){
+    path.push(...orb(t-i*.83/64));
+    if(i<64)history.push(...orb(t-i*3.6/62));
+  }
+  state={...camera,t,ball,quality,submerged,path,history,night:smooth(21.5,22.48,t),
+    orbSpeed:Math.hypot(...sub(orb(t+.015),orb(t-.015)))/.03,
+    velocity:unit(sub(orb(t+.015),orb(t-.015))),radius: .33+.10*smooth(6,9,t)*(1-smooth(13,14,t)),
+    uOrbIntensity:mix(5,13.5,submerged),solar:flags.solar.checked&&t<22.5,local:t>13.5&&t<26.5,
+    dof:flags.dof.checked,polar:flags.polar.checked,rays:flags.rays.checked,
+    letters:lettering,grain,sunMap:sunlight.z,orbMap:cube,depthMap:main.z};
+  renderShadows();
+  if(t<14.3&&camera.eye[1]>=0){
+    let reflected={...camera};
+    for(let key of ['eye','right','up','forward']){
+      let [x,y,z]=camera[key];reflected[key]=[x,-y,z];
+    }
+    drawView(reflected,true);
+  }
+  drawView(camera,false);
+  bind(fog);full(fogPass);
+  bind(accum[index%2]);
+  full(resolve,{previous:accum[1-index%2].color,weight:1/(index+1),source:main.color,second:fog.color,focus:Math.hypot(...sub(ball,camera.eye))});
+}
+let playing=false,now=0,prevTime=0,rate=0;
+function render(t){
+  const quality=$('quality').selectedIndex===1;
+  const fast=t<1.8||(t>=22&&t<=23.2)||t>=30.8;
+  const count=!flags.blur.checked?1:fast?(quality?24:16):(quality?12:6);
+  const w=playing&&!quality?1280:1920;
+  prepare(w,w*9/16,quality);
+  bind(accum[1]);gl.clear(gl.COLOR_BUFFER_BIT);
+  for(let i=0;i<count;i++){
+    let jitter=(sin((i+11)*78.233+Math.floor(t*fps)*.81)*43758.5453)%1;
+    let offset=count===1?0:((i+.5+jitter*.43)/count-.5)*110/360/fps;
+    sample(t===0||t===38?t:max(0,min(38,t+offset)),quality,i);
+  }
+  let base=accum[(count-1)%2].color,source=base;
+  for(let b of pyramid){
+    bind(b);full(kawase,{source});source=b.color;
+  }
+  bind({f:null,w:1920,h:1080});
+  full(grade,{t,shutterSamples:count,source:base,second:pyramid[1].color,third:pyramid[3].color,wide:pyramid[5].color,meter:source,frame:Math.floor(t*fps)});
+  $('bar').value=t;$('stamp').textContent=t.toFixed(2)+' / 38.00';
+  $('stats').textContent=rate.toFixed(1)+' fps · '+w+' px · '+count+'× · '+(hdr?'HDR':'sRGB8');
+}
+let request;
+function seek(t){
+  cancelAnimationFrame(request);playing=false;$('play').textContent='Play';
+  now=min(38,max(0,Number(t)||0));render(now);
+}
+function tick(ms){
+  if(!playing)return;
+  if(prevTime)rate=1000/max(1,ms-prevTime);
+  now+=prevTime?(ms-prevTime)*.001*Number($('speed').value):0;
+  prevTime=ms;
+  if(now>=38)return seek(38);
+  render(now);request=requestAnimationFrame(tick);
+}
+function toggle(){
+  if(playing)return seek(now);
+  if(now>=38)now=0;
+  prevTime=0;playing=true;$('play').textContent='Pause';request=requestAnimationFrame(tick);
+}
+function hide(){let ui=document.querySelector('aside');ui.hidden=!ui.hidden}
+$('hide').onclick=hide;$('play').onclick=toggle;
+$('bar').oninput=e=>seek(e.target.value);
+$('switches').onchange=()=>seek(now);
+window.onkeydown=e=>{
+  if(e.code==='Space'){e.preventDefault();if(!e.repeat)toggle()}
+  if(e.code==='KeyH')hide();
+};
+for(let [time,name] of [[0,'Snow Clear'],[3.5,'Basalt Fjord'],[9,'Mirror Title'],[11.8,'Mist Sweep'],[14,'Plunge'],[17.5,'Sub-Ice Keels'],[22.3,'Water Breach'],[26.5,'Aurora Climb'],[29.5,'Summit Awe'],[33.5,'Ridge Dive'],[37.8,'Storm Rain']]){
+  const button=document.createElement('button');
+  button.textContent=time.toFixed(1)+'s '+name;button.onclick=()=>seek(time);$('beats').append(button);
+}
+canvas.onpointerdown=e=>canvas.setPointerCapture(e.pointerId);
+canvas.onpointermove=e=>{
+  if(flags.orbit.checked&&e.buttons){
+    orbitYaw-=e.movementX*.005;orbitPitch+=e.movementY*.005;seek(now);
+  }
+};
+canvas.onwheel=e=>{
+  if(flags.orbit.checked){zoom=max(.2,min(6,zoom*exp(e.deltaY*.001)));seek(now)}
+};
+window.seek=seek;
+seek(0);
+</script>
+</html>
